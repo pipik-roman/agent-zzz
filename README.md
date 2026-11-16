@@ -27,6 +27,13 @@
 
 > **Current POC (v0.1)**: Verified telemetry on **Windows 10/11 + Google Antigravity**. **Claude Code**, **GitHub Copilot** (VS Code & CLI), and **Cursor** install `/zzz` via `agent-zzz setup`, but still need real-world harness testing and telemetry—please try them out and [report issues](https://github.com/pipik-roman/agent-zzz/issues).
 
+<div align="center">
+  <img src="docs/assets/agent-zzz-demo.gif" alt="agent-zzz terminal demo" width="850" />
+</div>
+
+<details>
+<summary>View simulated terminal transcript</summary>
+
 ```text
 $ npx agent-zzz
 
@@ -42,6 +49,8 @@ Waiting for active turns and tools to complete before sleeping... (Pass --now to
   [23:41:02] ... 10s remaining before sleep
 [2026-11-09 23:41:12] Triggering OS sleep now...
 ```
+
+</details>
 
 ---
 

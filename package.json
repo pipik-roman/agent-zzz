@@ -1,6 +1,6 @@
 {
   "name": "agent-zzz",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Safe, agent-aware computer sleep and hardware power management for autonomous coding agents.",
   "main": "src/index.js",
   "bin": {
@@ -16,7 +16,9 @@
     "bin/",
     "src/",
     "skills/",
+    "docs/",
     "README.md",
+    "SECURITY.md",
     "LICENSE"
   ],
   "keywords": [

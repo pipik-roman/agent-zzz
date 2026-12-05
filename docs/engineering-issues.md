@@ -50,6 +50,11 @@ A session waiting on `ask_question` is waiting for human input—it should not h
 
 - **Fix**: `ask_question` transitions immediately to idle; non-bypass shell commands are bounded to `45s`, `BypassSandbox` approval waits to `60s`, synchronous tools to `120s`, and compaction/thinking turns to `300s`.
 
+### 2.6 Hung/Silent Background Processes vs. IDE Task List Divergence
+When an agent launches a command that deadlocks or hangs indefinitely without producing output (e.g. `java -jar ... --help` hanging on Spring Boot non-daemon background threads or unclosed resources), the harness UI continues displaying the task as `RUNNING` because the operating system process never exited. If `agent-zzz` blocked indefinitely on any non-terminated process, a single frozen command would prevent workstation sleep forever. Conversely, silently ignoring it leaves the user confused when the IDE shows an active task while `agent-zzz` reports all sessions idle.
+
+- **Fix & Telemetry Transparency**: `agent-zzz` bounds silent background tasks to 300 seconds of log inactivity, expiring them so frozen tasks cannot hold OS power awake. In addition, telemetry records and displays these ignored silent/orphaned tasks explicitly (in `--check` diagnostics, JSON telemetry, and wait-loop logs) rather than silently dropping them, making the divergence between active OS execution and hung UI tasks completely transparent.
+
 ---
 
 ## 3. Countdown & CLI Safety Issues

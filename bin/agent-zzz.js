@@ -22,7 +22,7 @@ function parseArgs(argv = []) {
         disableWake: false,
         dryRun: false,
         waitIdle: true,
-        timeoutMinutes: 30,
+        timeoutMinutes: 0,
         pollIntervalSeconds: 5,
         checkOnly: false,
         status: false,
@@ -189,7 +189,7 @@ Options:
   --json                    Output audit telemetry as structured JSON
   --now, --skip-wait        Sleep immediately without waiting for concurrent agent sessions
   --delay, -d <seconds>     Abortable grace countdown before sleeping (default: 30)
-  --timeout, -t <minutes>   Maximum minutes to wait for active agent sessions (default: 30)
+  --timeout, -t <minutes>   Maximum minutes to wait for active agent sessions (default: 0, unlimited wait)
   --poll, -p <seconds>      Polling interval while waiting for idle state (default: 5)
   --hibernate               Hibernate (S4) instead of Standby/Sleep (S3/S0ix)
   --no-force                Allow OS applications/drivers to veto sleep via power locks

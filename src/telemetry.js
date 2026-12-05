@@ -456,7 +456,7 @@ function readMessageNotices(messagesDir, convId = '') {
  * @param {Object} [params.options]
  * @returns {Object|null}
  */
-function inspectAntigravitySession({ convId, transcriptPath, tasksDir, messagesDir, options = {} }) {
+function inspectAntigravitySession({ convId, transcriptPath, tasksDir, messagesDir, options = {}, ignoredTasks = null }) {
     const now = typeof options.nowMs === 'number' ? options.nowMs : Date.now();
     const legacyTranscriptAge = typeof options.maxTranscriptAgeSec === 'number' ? options.maxTranscriptAgeSec : null;
     const maxToolAgeSec = typeof options.maxToolAgeSec === 'number'
@@ -495,7 +495,7 @@ function inspectAntigravitySession({ convId, transcriptPath, tasksDir, messagesD
         maxBackgroundTaskAgeSec
     );
 
-    if (transcriptAgeSec > maxOverallAgeSec && !hasPotentiallyLiveLog) {
+    if (transcriptAgeSec > maxOverallAgeSec && !hasPotentiallyLiveLog && !ignoredTasks) {
         return null;
     }
 
@@ -581,6 +581,17 @@ function inspectAntigravitySession({ convId, transcriptPath, tasksDir, messagesD
                 ...task,
                 taskAgeSec,
                 logAgeSec
+            });
+        } else if (ignoredTasks) {
+            ignoredTasks.push({
+                convId,
+                shortConvId: convId.slice(0, 8),
+                id: task.id,
+                shortId: task.shortId,
+                description: task.description,
+                logFile: task.logFile,
+                silentAgeSec,
+                reason: silentAgeSec >= 60 ? `silent for ${Math.round(silentAgeSec / 60)}m` : `silent for ${silentAgeSec}s`
             });
         }
     }
@@ -741,6 +752,7 @@ function auditAntigravitySessions(options = {}) {
 
     const report = {
         sessions: [],
+        ignoredTasks: [],
         permissionDeniedCount: 0,
         unreadableCount: 0
     };
@@ -793,7 +805,8 @@ function auditAntigravitySessions(options = {}) {
                 transcriptPath,
                 tasksDir,
                 messagesDir,
-                options
+                options,
+                ignoredTasks: report.ignoredTasks
             });
             if (session) {
                 report.sessions.push(session);
@@ -828,18 +841,23 @@ function auditSessions(options = {}) {
     const adapters = [auditAntigravitySessions];
     const aggregate = {
         sessions: [],
+        ignoredTasks: [],
         permissionDeniedCount: 0,
         unreadableCount: 0
     };
     for (const adapter of adapters) {
         const res = adapter(options);
         aggregate.sessions = aggregate.sessions.concat(res.sessions);
+        if (Array.isArray(res.ignoredTasks)) {
+            aggregate.ignoredTasks = aggregate.ignoredTasks.concat(res.ignoredTasks);
+        }
         aggregate.permissionDeniedCount += res.permissionDeniedCount;
         aggregate.unreadableCount += res.unreadableCount;
     }
     if (options && typeof options._diagnostics === 'object' && options._diagnostics !== null) {
         options._diagnostics.permissionDeniedCount = aggregate.permissionDeniedCount;
         options._diagnostics.unreadableCount = aggregate.unreadableCount;
+        options._diagnostics.ignoredTasks = aggregate.ignoredTasks;
     }
     return aggregate;
 }

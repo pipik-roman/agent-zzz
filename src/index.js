@@ -35,8 +35,9 @@ function sleepAsync(ms) {
  */
 function checkStatus(options = {}) {
     const excludedSessionId = telemetry.resolveExcludedSessionId(options);
-    const diagnostics = { permissionDeniedCount: 0, unreadableCount: 0 };
+    const diagnostics = { permissionDeniedCount: 0, unreadableCount: 0, ignoredTasks: [] };
     const activeSessions = telemetry.findActiveSessions({ ...options, _diagnostics: diagnostics });
+    const ignoredTasks = diagnostics.ignoredTasks || [];
     const permissionDeniedCount = diagnostics.permissionDeniedCount || 0;
     const telemetryBlocked = permissionDeniedCount > 0;
     const sleepStates = power.getAvailableSleepStates();
@@ -50,6 +51,7 @@ function checkStatus(options = {}) {
         unreadableSessions: permissionDeniedCount,
         excludedSessionId: excludedSessionId || null,
         activeSessions,
+        ignoredTasks,
         sleepStates,
         powerAudit,
         lastLatch
@@ -70,23 +72,32 @@ function formatAuditReport(audit) {
         lines.push(`Self-exclusion active: ignoring session [${audit.excludedSessionId.slice(0, 8)}]`);
     }
 
+    const active = audit.activeSessions || audit.sessions || [];
+
     if (audit.telemetryBlocked) {
         lines.push(`Agent sessions: TELEMETRY BLOCKED — ${audit.unreadableSessions} external session(s) could not be read (EPERM/EACCES, likely sandbox isolation).`);
         lines.push('  Run outside the sandbox (BypassSandbox: true) to audit sibling sessions, or pass --now to bypass telemetry.');
-        if (audit.activeSessions.length > 0) {
-            lines.push(`  Readable active session(s) detected: ${audit.activeSessions.length}`);
-            for (const s of audit.activeSessions) {
+        if (active.length > 0) {
+            lines.push(`  Readable active session(s) detected: ${active.length}`);
+            for (const s of active) {
                 const atTime = s.lastActivityAt ? ` @ ${formatLocalTimestamp(s.lastActivityAt)}` : '';
                 lines.push(`  - [${s.harness}:${s.shortId}] "${s.topic}" (step ${s.step}, ${s.state}, ${s.ageSec}s ago${atTime})`);
             }
         }
-    } else if (audit.activeSessions.length === 0) {
+    } else if (active.length === 0) {
         lines.push('Agent sessions: All external coding agent sessions are idle.');
     } else {
-        lines.push(`Agent sessions: ${audit.activeSessions.length} active session(s) detected:`);
-        for (const s of audit.activeSessions) {
+        lines.push(`Agent sessions: ${active.length} active session(s) detected:`);
+        for (const s of active) {
             const atTime = s.lastActivityAt ? ` @ ${formatLocalTimestamp(s.lastActivityAt)}` : '';
             lines.push(`  - [${s.harness}:${s.shortId}] "${s.topic}" (step ${s.step}, ${s.state}, ${s.ageSec}s ago${atTime})`);
+        }
+    }
+
+    if (audit.ignoredTasks && audit.ignoredTasks.length > 0) {
+        lines.push(`Ignored silent background task(s):`);
+        for (const t of audit.ignoredTasks) {
+            lines.push(`  - [${t.shortConvId || t.convId.slice(0, 8)}/${t.shortId}] "${t.description || t.id}" (${t.reason}, log inactive)`);
         }
     }
 
@@ -113,13 +124,14 @@ function formatAuditReport(audit) {
  * @returns {Promise<{ ready: boolean, message: string }>}
  */
 async function waitForIdle(options = {}, logFn = console.log) {
-    const timeoutMinutes = typeof options.timeoutMinutes === 'number' ? options.timeoutMinutes : 30;
+    const timeoutMinutes = typeof options.timeoutMinutes === 'number' ? options.timeoutMinutes : 0;
     const pollSeconds = typeof options.pollIntervalSeconds === 'number' ? options.pollIntervalSeconds : 5;
     const timeoutMs = timeoutMinutes * 60 * 1000;
     const pollMs = pollSeconds * 1000;
     const startTime = Date.now();
 
-    let active = telemetry.findActiveSessions(options);
+    const diagnostics = { permissionDeniedCount: 0, unreadableCount: 0, ignoredTasks: [] };
+    let active = telemetry.findActiveSessions({ ...options, _diagnostics: diagnostics });
     if (active.length === 0) {
         return { ready: true, message: `[${formatLocalTimestamp(new Date(), true)}] All external agent sessions are idle.` };
     }
@@ -128,6 +140,12 @@ async function waitForIdle(options = {}, logFn = console.log) {
     for (const s of active) {
         const atTime = s.lastActivityAt ? ` @ ${formatLocalTimestamp(s.lastActivityAt)}` : '';
         logFn(`  - [${s.harness}:${s.shortId}] "${s.topic}" (step ${s.step}, ${s.state}, active ${s.ageSec}s ago${atTime})`);
+    }
+    if (diagnostics.ignoredTasks && diagnostics.ignoredTasks.length > 0) {
+        logFn(`Ignored silent background task(s):`);
+        for (const t of diagnostics.ignoredTasks) {
+            logFn(`  - [${t.shortConvId || t.convId.slice(0, 8)}/${t.shortId}] "${t.description || t.id}" (${t.reason}, log inactive)`);
+        }
     }
     logFn('Waiting for active turns and tools to complete before sleeping... (Pass --now to bypass)\n');
 
@@ -249,7 +267,7 @@ async function sleepSystem(options = {}) {
     }
 
     const startWaitMs = Date.now();
-    const baseTimeoutMin = typeof options.timeoutMinutes === 'number' ? options.timeoutMinutes : 30;
+    const baseTimeoutMin = typeof options.timeoutMinutes === 'number' ? options.timeoutMinutes : 0;
     let finalAudit = initialAudit;
     let warnedPowerLocks = false;
 

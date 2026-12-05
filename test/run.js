@@ -15,6 +15,7 @@ test('parseArgs parses defaults and custom flags cleanly', () => {
     assert.equal(defaults.force, true);
     assert.equal(defaults.waitIdle, true);
     assert.equal(defaults.hibernate, false);
+    assert.equal(defaults.timeoutMinutes, 0);
 
     const custom = parseArgs(['--now', '--delay', '5', '--hibernate', '--no-force', '--exclude-session', 'abc-123']);
     assert.equal(custom.waitIdle, false);
@@ -847,6 +848,16 @@ test('telemetry expires silent orphan background tasks at 300s while keeping str
         assert.deepEqual(active.map((s) => s.id), [streamingId]);
         assert.equal(active[0].state, 'running background task "task-149"');
         assert.equal(active[0].ageSec, 45);
+
+        const audit = telemetry.auditAntigravitySessions({ appDataDir: tmpRoot, nowMs });
+        assert.equal(audit.ignoredTasks.length, 1);
+        assert.equal(audit.ignoredTasks[0].shortId, 'task-149');
+        assert.equal(audit.ignoredTasks[0].description, 'mvn test');
+        assert.match(audit.ignoredTasks[0].reason, /silent for 10m/);
+
+        const formatted = formatAuditReport(audit);
+        assert.match(formatted, /Ignored silent background task\(s\):/);
+        assert.match(formatted, /task-149/);
     } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

@@ -265,10 +265,17 @@ test('telemetry tracks CHECKPOINT compaction and SYSTEM_MESSAGE thinking turns',
         assert.equal(byId[sessSysMsg].state, 'model generating response');
         assert.equal(byId[sessSysMsg].topic, 'Analyze codebase and report');
 
-        // 350 seconds later (past 300s maxThinkingAgeSec cap) -> settled/stale
-        const timedOut = telemetry.findActiveAntigravitySessions({
+        // 350 seconds later -> still active under unified 600s maxActiveAgeSec (long thinking / compaction safe)
+        const stillThinking = telemetry.findActiveAntigravitySessions({
             appDataDir: tmpRoot,
             nowMs: tBase.getTime() + 350 * 1000
+        });
+        assert.equal(stillThinking.length, 2);
+
+        // 650 seconds later (past 600s maxActiveAgeSec cap) -> settled/stale
+        const timedOut = telemetry.findActiveAntigravitySessions({
+            appDataDir: tmpRoot,
+            nowMs: tBase.getTime() + 650 * 1000
         });
         assert.equal(timedOut.length, 0);
     } finally {
@@ -716,15 +723,17 @@ test('telemetry handles single-task cancellation in messages and blocks spoofed 
     }
 });
 
-test('telemetry bounds non-bypass run_command to 45s, approval waits to 60s, sync tools to 120s, and ignores ask_question', () => {
+test('telemetry unifies approval gates at 60s, active tools/thinking at 600s, handles partial batches, and ignores ask_question', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-zzz-tools-'));
     try {
         const approvalId = '4afb5010-approval';
         const askId = '59ce7061-askq';
         const runId = '22223333-run';
         const editId = '11112222-edit';
+        const mcpId = '33334444-mcp';
+        const parallelId = '55556666-parallel';
 
-        for (const id of [approvalId, askId, runId, editId]) {
+        for (const id of [approvalId, askId, runId, editId, mcpId, parallelId]) {
             fs.mkdirSync(path.join(tmpRoot, 'brain', id, '.system_generated', 'logs'), { recursive: true });
         }
 
@@ -782,31 +791,77 @@ test('telemetry bounds non-bypass run_command to 45s, approval waits to 60s, syn
         ].join('\n'));
         fs.utimesSync(editPath, t0, t0);
 
-        // At +10s: approval, non-bypass run_command, and edit_file are active; ask_question is ALREADY idle
-        const at10s = telemetry.findActiveAntigravitySessions({ appDataDir: tmpRoot, nowMs: t0.getTime() + 10 * 1000 });
-        const map10s = Object.fromEntries(at10s.map((s) => [s.id, s]));
-        assert.equal(map10s[approvalId].state, 'awaiting approval for "run_command"');
-        assert.equal(map10s[runId].state, 'running tool "run_command"');
-        assert.equal(map10s[editId].state, 'running tool "edit_file"');
-        assert.equal(map10s[askId], undefined);
+        const mcpPath = path.join(tmpRoot, 'brain', mcpId, '.system_generated', 'logs', 'transcript.jsonl');
+        fs.writeFileSync(mcpPath, [
+            JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>Run long MCP query</USER_REQUEST>' }),
+            JSON.stringify({
+                step_index: 8,
+                type: 'PLANNER_RESPONSE',
+                status: 'DONE',
+                created_at: t0.toISOString(),
+                tool_calls: [{ name: 'call_mcp_tool', args: { ServerName: 'analytics', ToolName: 'deep_scan' } }]
+            })
+        ].join('\n'));
+        fs.utimesSync(mcpPath, t0, t0);
 
-        // At +55s (> 45s non-bypass run_command cap, <= 60s approval cap): approval & edit_file stay active, plain run_command expires
-        const at55s = telemetry.findActiveAntigravitySessions({ appDataDir: tmpRoot, nowMs: t0.getTime() + 55 * 1000 });
-        assert.deepEqual(at55s.map((s) => s.id).sort(), [editId, approvalId].sort());
+        const parallelPath = path.join(tmpRoot, 'brain', parallelId, '.system_generated', 'logs', 'transcript.jsonl');
+        const tFocusDone = new Date(t0.getTime() + 2 * 1000);
+        fs.writeFileSync(parallelPath, [
+            JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>Parallel focus + bypass</USER_REQUEST>' }),
+            JSON.stringify({
+                step_index: 20,
+                type: 'PLANNER_RESPONSE',
+                status: 'DONE',
+                created_at: t0.toISOString(),
+                tool_calls: [
+                    { name: 'update_focus', args: { focus: 'Testing approval gate' } },
+                    { name: 'run_command', args: { BypassSandbox: true, CommandLine: 'git status' } }
+                ]
+            }),
+            JSON.stringify({
+                step_index: 21,
+                type: 'GENERIC',
+                status: 'DONE',
+                created_at: tFocusDone.toISOString(),
+                content: 'Created At: 2026-11-09T09:03:53Z\nCompleted At: 2026-11-09T09:03:53Z\nOK'
+            })
+        ].join('\n'));
+        fs.utimesSync(parallelPath, tFocusDone, tFocusDone);
 
-        // At +70s (> 60s approval cap, <= 120s sync tool cap): approval expires, edit_file still active
+        // At +4s: run_command (<12s) and edit_file (<5s) still report running; BypassSandbox & partial parallel batch report awaiting approval; ask_question is ALREADY idle
+        const at4s = telemetry.findActiveAntigravitySessions({ appDataDir: tmpRoot, nowMs: t0.getTime() + 4 * 1000 });
+        const map4s = Object.fromEntries(at4s.map((s) => [s.id, s]));
+        assert.equal(map4s[approvalId].state, 'awaiting approval for "run_command"');
+        assert.equal(map4s[parallelId].state, 'awaiting approval for "run_command"');
+        assert.equal(map4s[runId].state, 'running tool "run_command"');
+        assert.equal(map4s[editId].state, 'running tool "edit_file"');
+        assert.equal(map4s[mcpId].state, 'running tool "call_mcp_tool"');
+        assert.equal(map4s[askId], undefined);
+
+        // At +15s (>5s fileEdit grace and >12s runCommand grace): both edit_file and unbackgrounded run_command transition to awaiting approval
+        const at15s = telemetry.findActiveAntigravitySessions({ appDataDir: tmpRoot, nowMs: t0.getTime() + 15 * 1000 });
+        const map15s = Object.fromEntries(at15s.map((s) => [s.id, s]));
+        assert.equal(map15s[runId].state, 'awaiting approval for "run_command"');
+        assert.equal(map15s[editId].state, 'awaiting approval for "edit_file"');
+        assert.equal(map15s[mcpId].state, 'running tool "call_mcp_tool"');
+
+        // At +70s (> 60s unified approval cap): ALL approval-gated waits (BypassSandbox, parallel batch, plain run_command, edit_file) expire together; long sync MCP tool stays active!
         const at70s = telemetry.findActiveAntigravitySessions({ appDataDir: tmpRoot, nowMs: t0.getTime() + 70 * 1000 });
-        assert.deepEqual(at70s.map((s) => s.id), [editId]);
+        assert.deepEqual(at70s.map((s) => s.id), [mcpId]);
 
-        // At +150s (> 120s sync tool cap): edit_file expires cleanly instead of blocking 900s
-        const at150s = telemetry.findActiveAntigravitySessions({ appDataDir: tmpRoot, nowMs: t0.getTime() + 150 * 1000 });
-        assert.equal(at150s.length, 0);
+        // At +350s: long sync MCP tool is STILL active under unified 600s maxActiveAgeSec
+        const at350s = telemetry.findActiveAntigravitySessions({ appDataDir: tmpRoot, nowMs: t0.getTime() + 350 * 1000 });
+        assert.deepEqual(at350s.map((s) => s.id), [mcpId]);
+
+        // At +650s (> 600s unified maxActiveAgeSec cap): long sync MCP tool expires cleanly
+        const at650s = telemetry.findActiveAntigravitySessions({ appDataDir: tmpRoot, nowMs: t0.getTime() + 650 * 1000 });
+        assert.equal(at650s.length, 0);
     } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
 });
 
-test('telemetry expires silent orphan background tasks at 300s while keeping streaming long builds alive', () => {
+test('telemetry expires silent orphan background tasks at 600s while keeping streaming long builds alive', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-zzz-bgtask-silence-'));
     try {
         const silentId = 'silent-orphan-task';
@@ -839,7 +894,7 @@ test('telemetry expires silent orphan background tasks at 300s while keeping str
         fs.utimesSync(streamTranscript, tLaunch, tLaunch);
 
         const streamLog = path.join(tmpRoot, 'brain', streamingId, '.system_generated', 'tasks', 'task-149.log');
-        const nowMs = tLaunch.getTime() + 600 * 1000; // 10 minutes after launch
+        const nowMs = tLaunch.getTime() + 660 * 1000; // 11 minutes after launch (> 600s unified maxActiveAgeSec)
         const recentWrite = new Date(nowMs - 45 * 1000); // log wrote 45s ago during quiet compile phase
         fs.writeFileSync(streamLog, '[INFO] Compiling module...\n');
         fs.utimesSync(streamLog, recentWrite, recentWrite);
@@ -853,7 +908,7 @@ test('telemetry expires silent orphan background tasks at 300s while keeping str
         assert.equal(audit.ignoredTasks.length, 1);
         assert.equal(audit.ignoredTasks[0].shortId, 'task-149');
         assert.equal(audit.ignoredTasks[0].description, 'mvn test');
-        assert.match(audit.ignoredTasks[0].reason, /silent for 10m/);
+        assert.match(audit.ignoredTasks[0].reason, /silent for 11m/);
 
         const formatted = formatAuditReport(audit);
         assert.match(formatted, /Ignored silent background task\(s\):/);

@@ -33,7 +33,7 @@ When an agent invokes a sleep checker that scans active transcripts on disk, it 
 ### 2.2 Background Tasks Across Text-Only Handoffs & Quiet Compile Phases
 When an agent launches a background build (`mvn test`, `npm test`) and emits a text-only `PLANNER_RESPONSE` ("Waiting for tests to finish..."), the transcript's latest entry looks like a completed model reply even though the child process is still running. During long compile phases, `transcript.jsonl` also stops updating while `.system_generated/tasks/*.log` continues streaming output.
 
-- **Fix**: `agent-zzz` tracks open background task IDs across text-only handoffs and checks `.system_generated/tasks/*.log` modification timestamps directly, keeping the session marked active while logs stream and bounding silent orphan tasks at 300 seconds.
+- **Fix**: `agent-zzz` tracks open background task IDs across text-only handoffs and checks `.system_generated/tasks/*.log` modification timestamps directly, keeping the session marked active while logs stream and bounding silent orphan tasks under the unified `600s` active-execution ceiling (`maxActiveAgeSec`).
 
 ### 2.3 Force-Stopped Sessions & Canceled Tasks in `.system_generated/messages/`
 When a user force-stops a running session or cancels a background task, the harness writes cancellation notices under `.system_generated/messages/` instead of appending to `transcript.jsonl`. Without checking `messages/`, a canceled task kept the machine awake for minutes.
@@ -45,15 +45,15 @@ Reading another session's transcript via `read_file` or quoting task logs in com
 
 - **Fix**: Task IDs are scoped strictly to the owning session ID, and passive `Timer:`/`Cron:`/`Schedule:` tasks are excluded once the turn completes.
 
-### 2.5 Human-Input Idle (`ask_question`) vs. Bounded Active Tool Windows
-A session waiting on `ask_question` is waiting for human input—it should not hold the workstation awake all night. Conversely, active shell commands, `BypassSandbox` approval gates, and file edits need realistic upper bounds so a crashed turn cannot block sleep indefinitely.
+### 2.5 Human-Input Idle (`ask_question`) vs. Unified Approval & Execution Tiers
+A session waiting on `ask_question` is waiting for human input—it should not hold the workstation awake all night. Similarly, human-gated approval prompts (`BypassSandbox: true`, pending `edit_file`/`write_file` confirmations after `5s`, and unbackgrounded `run_command` past `WaitMsBeforeAsync` `12s`—including inside partially completed parallel tool batches) should share a short, consistent grace window rather than conflicting `45s`/`60s`/`120s` timers, while active machine work (model thinking, compaction, synchronous non-approval tools, and silent background tasks) shares one safe upper bound.
 
-- **Fix**: `ask_question` transitions immediately to idle; non-bypass shell commands are bounded to `45s`, `BypassSandbox` approval waits to `60s`, synchronous tools to `120s`, and compaction/thinking turns to `300s`.
+- **Fix**: `ask_question` transitions immediately to idle (`0s`). All human-gated tool approvals share a unified `60s` ceiling (`maxApprovalAgeSec`). All active machine execution (model thinking/compaction, synchronous non-approval tools, `RUNNING` status, and silent background tasks) shares a unified `600s` ceiling (`maxActiveAgeSec`).
 
 ### 2.6 Hung/Silent Background Processes vs. IDE Task List Divergence
 When an agent launches a command that deadlocks or hangs indefinitely without producing output (e.g. `java -jar ... --help` hanging on Spring Boot non-daemon background threads or unclosed resources), the harness UI continues displaying the task as `RUNNING` because the operating system process never exited. If `agent-zzz` blocked indefinitely on any non-terminated process, a single frozen command would prevent workstation sleep forever. Conversely, silently ignoring it leaves the user confused when the IDE shows an active task while `agent-zzz` reports all sessions idle.
 
-- **Fix & Telemetry Transparency**: `agent-zzz` bounds silent background tasks to 300 seconds of log inactivity, expiring them so frozen tasks cannot hold OS power awake. In addition, telemetry records and displays these ignored silent/orphaned tasks explicitly (in `--check` diagnostics, JSON telemetry, and wait-loop logs) rather than silently dropping them, making the divergence between active OS execution and hung UI tasks completely transparent.
+- **Fix & Telemetry Transparency**: `agent-zzz` bounds silent background tasks to `600` seconds (`maxActiveAgeSec`) of log inactivity, expiring them so frozen tasks cannot hold OS power awake. In addition, telemetry records and displays these ignored silent/orphaned tasks explicitly (in `--check` diagnostics, JSON telemetry, and wait-loop logs) rather than silently dropping them, making the divergence between active OS execution and hung UI tasks completely transparent.
 
 ---
 

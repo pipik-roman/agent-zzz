@@ -445,9 +445,97 @@ function readMessageNotices(messagesDir, convId = '') {
 }
 
 /**
+ * Inspects trailing entries to detect an incomplete parallel or single `tool_calls` batch.
+ * In Antigravity, when parallel tools run (e.g. `update_focus` + `run_command`), completed tools
+ * append `GENERIC` entries immediately while remaining tools wait for approval or completion.
+ * @param {Array<Object>} entries
+ * @param {number} fallbackTimestampMs
+ * @returns {{ pendingToolCalls: Array<Object>, batchCreatedMs: number|null }}
+ */
+function findPendingToolBatch(entries, fallbackTimestampMs) {
+    if (!Array.isArray(entries) || entries.length === 0) {
+        return { pendingToolCalls: [], batchCreatedMs: null };
+    }
+
+    const last = entries[entries.length - 1];
+    if (last.type === 'PLANNER_RESPONSE') {
+        const toolCalls = Array.isArray(last.tool_calls) ? last.tool_calls : [];
+        return {
+            pendingToolCalls: toolCalls,
+            batchCreatedMs: toolCalls.length > 0 ? (parseTimestampMs(last.created_at) ?? fallbackTimestampMs) : null
+        };
+    }
+
+    if (last.type !== 'GENERIC') {
+        return { pendingToolCalls: [], batchCreatedMs: null };
+    }
+
+    const genericEntries = [];
+    let plannerIdx = -1;
+    for (let i = entries.length - 1; i >= 0; i--) {
+        const e = entries[i];
+        if (e.type === 'GENERIC') {
+            genericEntries.unshift(e);
+            continue;
+        }
+        if (e.type === 'PLANNER_RESPONSE') {
+            plannerIdx = i;
+        }
+        break;
+    }
+
+    if (plannerIdx < 0) {
+        return { pendingToolCalls: [], batchCreatedMs: null };
+    }
+
+    const planner = entries[plannerIdx];
+    const toolCalls = Array.isArray(planner.tool_calls) ? planner.tool_calls : [];
+    if (toolCalls.length === 0 || genericEntries.length >= toolCalls.length) {
+        return { pendingToolCalls: [], batchCreatedMs: null };
+    }
+
+    const remaining = [...toolCalls];
+    const isMetaTool = (tc) => !!(tc && (tc.name === 'update_focus' || tc.name === 'update_steps' || tc.name === 'ask_question'));
+    const isApprovalCandidate = (tc) => {
+        if (!tc) return false;
+        const val = tc.args && tc.args.BypassSandbox;
+        return val === true || val === 'true' || val === '"true"'
+            || tc.name === 'run_command' || tc.name === 'edit_file' || tc.name === 'write_file';
+    };
+
+    for (const g of genericEntries) {
+        const gContent = typeof g.content === 'string' ? g.content : '';
+        let removeIdx = -1;
+
+        if (g.status === 'RUNNING' || /Command exited with code|No output from the command|Tool is running as a background task/i.test(gContent)) {
+            removeIdx = remaining.findIndex((tc) => tc && tc.name === 'run_command');
+        } else if (/\bOK\s*$/.test(gContent.trim())) {
+            removeIdx = remaining.findIndex(isMetaTool);
+        }
+
+        if (removeIdx < 0) {
+            removeIdx = remaining.findIndex((tc) => !isApprovalCandidate(tc));
+        }
+        if (removeIdx < 0) {
+            removeIdx = 0;
+        }
+        if (remaining.length > 0) {
+            remaining.splice(removeIdx, 1);
+        }
+    }
+
+    return {
+        pendingToolCalls: remaining,
+        batchCreatedMs: parseTimestampMs(planner.created_at) ?? fallbackTimestampMs
+    };
+}
+
+/**
  * Evaluates whether a single Antigravity conversation is currently active.
- * Accounts for synchronous tool calls, approval waits, open background tasks, live `.log` output,
- * `.system_generated/messages/` cancellations/force-stops, compaction checkpoints, and turn handoff buffers.
+ * Consolidates timeouts into two non-conflicting tiers:
+ * - `maxApprovalAgeSec` (60s): human-gated approvals (`BypassSandbox`, pending `edit_file`/`write_file`, unbackgrounded `run_command`).
+ * - `maxActiveAgeSec` (600s): active machine execution (model thinking, compaction, sync non-approval tools, `RUNNING` status, silent tasks).
+ * Explicit `ask_question` prompts transition to idle immediately (0s); streaming `.log` tasks remain active indefinitely.
  * @param {Object} params
  * @param {string} params.convId
  * @param {string} params.transcriptPath
@@ -459,22 +547,20 @@ function readMessageNotices(messagesDir, convId = '') {
 function inspectAntigravitySession({ convId, transcriptPath, tasksDir, messagesDir, options = {}, ignoredTasks = null }) {
     const now = typeof options.nowMs === 'number' ? options.nowMs : Date.now();
     const legacyTranscriptAge = typeof options.maxTranscriptAgeSec === 'number' ? options.maxTranscriptAgeSec : null;
-    const maxToolAgeSec = typeof options.maxToolAgeSec === 'number'
-        ? options.maxToolAgeSec
-        : (legacyTranscriptAge !== null ? legacyTranscriptAge : 120);
-    const maxRunCommandAgeSec = typeof options.maxRunCommandAgeSec === 'number'
-        ? options.maxRunCommandAgeSec
-        : (legacyTranscriptAge !== null ? Math.min(legacyTranscriptAge, 45) : 45);
     const maxApprovalAgeSec = typeof options.maxApprovalAgeSec === 'number'
         ? options.maxApprovalAgeSec
         : (legacyTranscriptAge !== null ? Math.min(legacyTranscriptAge, 60) : 60);
-    const maxRunningStatusAgeSec = typeof options.maxRunningStatusAgeSec === 'number'
-        ? options.maxRunningStatusAgeSec
-        : (legacyTranscriptAge !== null ? legacyTranscriptAge : 120);
-    const maxThinkingAgeSec = typeof options.maxThinkingAgeSec === 'number' ? options.maxThinkingAgeSec : 300;
-    const maxBackgroundTaskAgeSec = typeof options.maxBackgroundTaskAgeSec === 'number' ? options.maxBackgroundTaskAgeSec : 300;
+    const maxActiveAgeSec = typeof options.maxActiveAgeSec === 'number'
+        ? options.maxActiveAgeSec
+        : (legacyTranscriptAge !== null ? legacyTranscriptAge : 600);
+    const maxToolAgeSec = typeof options.maxToolAgeSec === 'number' ? options.maxToolAgeSec : maxActiveAgeSec;
+    const maxRunningStatusAgeSec = typeof options.maxRunningStatusAgeSec === 'number' ? options.maxRunningStatusAgeSec : maxActiveAgeSec;
+    const maxThinkingAgeSec = typeof options.maxThinkingAgeSec === 'number' ? options.maxThinkingAgeSec : maxActiveAgeSec;
+    const maxBackgroundTaskAgeSec = typeof options.maxBackgroundTaskAgeSec === 'number' ? options.maxBackgroundTaskAgeSec : maxActiveAgeSec;
     const recentTaskLogSec = typeof options.recentTaskLogSec === 'number' ? options.recentTaskLogSec : 30;
     const recentTouchSec = typeof options.recentTouchSec === 'number' ? options.recentTouchSec : 15;
+    const runCommandApprovalGraceSec = typeof options.runCommandApprovalGraceSec === 'number' ? options.runCommandApprovalGraceSec : 12;
+    const fileEditApprovalGraceSec = typeof options.fileEditApprovalGraceSec === 'number' ? options.fileEditApprovalGraceSec : 5;
     const maxTailBytes = typeof options.maxTailBytes === 'number' ? options.maxTailBytes : 262144;
 
     const stat = fs.statSync(transcriptPath);
@@ -487,9 +573,8 @@ function inspectAntigravitySession({ convId, transcriptPath, tasksDir, messagesD
     const maxLogWatchSec = Math.max(recentTaskLogSec, maxBackgroundTaskAgeSec);
     const hasPotentiallyLiveLog = taskLogFiles.some((f) => Math.max(0, Math.round((now - f.mtimeMs) / 1000)) <= maxLogWatchSec);
     const maxOverallAgeSec = Math.max(
-        maxToolAgeSec,
-        maxRunCommandAgeSec,
         maxApprovalAgeSec,
+        maxToolAgeSec,
         maxRunningStatusAgeSec,
         maxThinkingAgeSec,
         maxBackgroundTaskAgeSec
@@ -596,23 +681,41 @@ function inspectAntigravitySession({ convId, transcriptPath, tasksDir, messagesD
         }
     }
 
-    const toolCalls = (last.type === 'PLANNER_RESPONSE' && Array.isArray(last.tool_calls)) ? last.tool_calls : [];
-    const hasToolCalls = toolCalls.length > 0;
-    const isAskQuestion = hasToolCalls && toolCalls.every((tc) => tc && tc.name === 'ask_question');
-    const hasRunCommand = hasToolCalls && toolCalls.some((tc) => tc && tc.name === 'run_command');
-    const isApprovalArg = (tc) => {
+    const { pendingToolCalls, batchCreatedMs } = findPendingToolBatch(entries, stat.mtimeMs);
+    const hasToolCalls = pendingToolCalls.length > 0;
+    const toolAgeSec = (last.type === 'GENERIC' && batchCreatedMs !== null)
+        ? Math.max(0, Math.round((now - batchCreatedMs) / 1000))
+        : transcriptAgeSec;
+    const isAskQuestion = hasToolCalls && pendingToolCalls.every((tc) => tc && tc.name === 'ask_question');
+    const isBypassApprovalArg = (tc) => {
         if (!tc || !tc.args) return false;
         const val = tc.args.BypassSandbox;
         return val === true || val === 'true' || val === '"true"';
     };
-    const approvalTool = hasToolCalls ? toolCalls.find(isApprovalArg) : null;
-    const needsApproval = !!approvalTool;
+    const isFileEditTool = (tc) => !!(tc && (tc.name === 'edit_file' || tc.name === 'write_file'));
+    const isRunCommandTool = (tc) => !!(tc && tc.name === 'run_command');
 
-    let effectiveToolMaxAgeSec = maxToolAgeSec;
-    if (needsApproval) {
-        effectiveToolMaxAgeSec = maxApprovalAgeSec;
-    } else if (hasRunCommand) {
-        effectiveToolMaxAgeSec = maxRunCommandAgeSec;
+    const bypassTool = hasToolCalls ? pendingToolCalls.find(isBypassApprovalArg) : null;
+    const runCommandTool = hasToolCalls ? pendingToolCalls.find(isRunCommandTool) : null;
+    const fileEditTool = hasToolCalls ? pendingToolCalls.find(isFileEditTool) : null;
+    const nonApprovalTool = hasToolCalls
+        ? pendingToolCalls.find((tc) => tc && tc.name !== 'ask_question' && !isBypassApprovalArg(tc) && !isRunCommandTool(tc) && !isFileEditTool(tc))
+        : null;
+
+    const isApprovalGatedBatch = !!(bypassTool || ((runCommandTool || fileEditTool) && !nonApprovalTool));
+    const effectiveToolMaxAgeSec = isApprovalGatedBatch ? maxApprovalAgeSec : maxToolAgeSec;
+
+    let needsApproval = false;
+    let approvalTool = null;
+    if (bypassTool) {
+        needsApproval = true;
+        approvalTool = bypassTool;
+    } else if (runCommandTool && toolAgeSec > runCommandApprovalGraceSec && !nonApprovalTool) {
+        needsApproval = true;
+        approvalTool = runCommandTool;
+    } else if (fileEditTool && toolAgeSec > fileEditApprovalGraceSec && !nonApprovalTool) {
+        needsApproval = true;
+        approvalTool = fileEditTool;
     }
 
     const lastStartMatch = (last.type === 'GENERIC' && last.status === 'RUNNING' && typeof last.content === 'string')
@@ -630,7 +733,7 @@ function inspectAntigravitySession({ convId, transcriptPath, tasksDir, messagesD
     const isPassiveLastTimer = isPassiveTimerEntry(last);
     const isToolRunning = hasToolCalls
         && !isAskQuestion
-        && transcriptAgeSec <= effectiveToolMaxAgeSec;
+        && toolAgeSec <= effectiveToolMaxAgeSec;
     const isRunningStatus = last.status === 'RUNNING'
         && !isPassiveLastTimer
         && !isAskQuestion
@@ -648,6 +751,7 @@ function inspectAntigravitySession({ convId, transcriptPath, tasksDir, messagesD
     )
         && !(last.type === 'GENERIC' && (isPassiveLastTimer || isLastCanceledTask))
         && !isLastForceStopSystemMsg
+        && !(hasToolCalls && !isToolRunning)
         && transcriptAgeSec <= maxThinkingAgeSec;
     const isRecentTouch = transcriptAgeSec < recentTouchSec
         && !isAskQuestion
@@ -664,10 +768,10 @@ function inspectAntigravitySession({ convId, transcriptPath, tasksDir, messagesD
     if (isToolRunning) {
         if (approvalTool && approvalTool.name) {
             toolName = approvalTool.name;
-        } else if (hasRunCommand) {
+        } else if (runCommandTool) {
             toolName = 'run_command';
-        } else if (toolCalls[0] && toolCalls[0].name) {
-            toolName = toolCalls[0].name;
+        } else if (pendingToolCalls[0] && pendingToolCalls[0].name) {
+            toolName = pendingToolCalls[0].name;
         }
     }
 
@@ -881,6 +985,7 @@ module.exports = {
     extractBackgroundTaskState,
     readTaskLogFiles,
     readMessageNotices,
+    findPendingToolBatch,
     inspectAntigravitySession,
     resolveExcludedSessionId,
     auditAntigravitySessions,
